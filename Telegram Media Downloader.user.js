@@ -46,6 +46,411 @@
     return h >>> 0;
   };
 
+  // Queue for click-collected downloads (persisted to sessionStorage)
+  const QUEUE_KEY = "tel-downloader-queue-v1";
+  let downloadQueue = [];
+
+  const loadQueue = () => {
+    try {
+      const raw = sessionStorage.getItem(QUEUE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) downloadQueue = parsed;
+    } catch (e) {
+      logger.error("Failed to load queue: " + e.message);
+    }
+  };
+
+  const saveQueue = () => {
+    try {
+      sessionStorage.setItem(QUEUE_KEY, JSON.stringify(downloadQueue));
+    } catch (e) {
+      logger.error("Failed to save queue: " + e.message);
+    }
+  };
+
+  const parseFileNameFromUrl = (url) => {
+    if (!url) return null;
+    if (url.startsWith("blob:")) return "blob_" + hashCode(url).toString(36);
+    try {
+      const parts = url.split("/");
+      const last = parts[parts.length - 1];
+      const meta = JSON.parse(decodeURIComponent(last));
+      if (meta && meta.fileName) return meta.fileName;
+    } catch (e) {
+      // ignore
+    }
+    try {
+      const u = new URL(url, location.origin);
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      if (seg) return decodeURIComponent(seg);
+    } catch (e) {}
+    return "unknown_" + hashCode(url).toString(36);
+  };
+
+  const addToQueue = (url, type) => {
+    if (!url) return false;
+    // Prevent duplicates for same URL unless previous entry errored
+    const existing = downloadQueue.find((it) => it.url === url);
+    if (existing && existing.status !== "error") {
+      // already in queue
+      showToast("Already in queue");
+      // refresh timestamp
+      existing.createdAt = new Date().toISOString();
+      saveQueue();
+      renderQueuePanel();
+      return false;
+    }
+    const id = hashCode(url + "|" + Date.now()).toString(36);
+    const item = {
+      id,
+      url,
+      fileName: parseFileNameFromUrl(url),
+      type:
+        type ||
+        (url.indexOf("audio") >= 0
+          ? "audio"
+          : url.indexOf(".jpg") >= 0 || url.indexOf(".png") >= 0
+            ? "image"
+            : "video"),
+      status: "queued",
+      createdAt: new Date().toISOString(),
+    };
+    downloadQueue.push(item);
+    saveQueue();
+    renderQueuePanel();
+    showToast("Added to queue");
+    return true;
+  };
+
+  const removeFromQueue = (id) => {
+    downloadQueue = downloadQueue.filter((it) => it.id !== id);
+    saveQueue();
+    renderQueuePanel();
+  };
+
+  const startDownloadItem = (item) => {
+    if (!item || !item.url) return;
+    item.status = "downloading";
+    item.progress = 0;
+    renderQueuePanel();
+    const onComplete = () => {
+      item.status = "done";
+      item.progress = 100;
+      saveQueue();
+      renderQueuePanel();
+    };
+    const onError = (err) => {
+      logger.error(
+        "Download failed: " + (err && err.message ? err.message : err),
+        item.fileName,
+      );
+      item.status = "error";
+      saveQueue();
+      renderQueuePanel();
+    };
+    const onProgress = (p) => {
+      item.progress = p;
+      renderQueuePanel();
+    };
+
+    try {
+      if (item.type === "audio")
+        tel_download_audio(item.url, {
+          hideProgress: true,
+          onComplete,
+          onError,
+          onProgress,
+        });
+      else if (item.type === "image")
+        tel_download_image(item.url, {
+          hideProgress: true,
+          onComplete,
+          onError,
+          onProgress,
+        });
+      else
+        tel_download_video(item.url, {
+          hideProgress: true,
+          onComplete,
+          onError,
+          onProgress,
+        });
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  const downloadAll = () => {
+    // start downloads sequentially to avoid overload
+    const toDownload = downloadQueue.filter((it) => it.status === "queued");
+    let idx = 0;
+    const next = () => {
+      if (idx >= toDownload.length) return;
+      const it = toDownload[idx++];
+      startDownloadItem(it);
+      setTimeout(next, 500);
+    };
+    next();
+  };
+
+  // Queue UI
+  let queuePanelOpen = false;
+  const renderQueuePanel = () => {
+    const container = document.getElementById("tel-downloader-queue-container");
+    if (!container) return;
+    const list = container.querySelector(".td-queue-list");
+    const count = container.querySelector(".td-queue-count");
+    list.innerHTML = "";
+    downloadQueue.forEach((it) => {
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.justifyContent = "space-between";
+      row.style.alignItems = "center";
+      row.style.padding = "4px 6px";
+      row.style.borderBottom = "1px solid rgba(255,255,255,0.04)";
+
+      const label = document.createElement("div");
+      label.style.flex = "1";
+      label.style.marginRight = "6px";
+      label.style.overflow = "hidden";
+      label.style.textOverflow = "ellipsis";
+      label.style.whiteSpace = "nowrap";
+      label.textContent = it.fileName || it.url;
+      if (it.status && it.status !== "queued") {
+        const statusSpan = document.createElement("span");
+        statusSpan.style.marginLeft = "6px";
+        statusSpan.style.color = "#B6C649";
+        statusSpan.style.fontSize = "11px";
+        statusSpan.textContent = `(${it.status}${it.progress ? ` ${it.progress}%` : ""})`;
+        label.appendChild(statusSpan);
+      }
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "6px";
+
+      const dl = document.createElement("button");
+      dl.textContent = it.status === "queued" ? "Download" : it.status;
+      dl.style.cursor = "pointer";
+      dl.onclick = () => startDownloadItem(it);
+
+      const rem = document.createElement("button");
+      rem.textContent = "Remove";
+      rem.style.cursor = "pointer";
+      rem.onclick = () => removeFromQueue(it.id);
+
+      actions.appendChild(dl);
+      actions.appendChild(rem);
+      row.appendChild(label);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+    count.textContent = downloadQueue.length;
+  };
+
+  const toggleQueuePanel = () => {
+    const container = document.getElementById("tel-downloader-queue-container");
+    if (!container) return;
+    const bodyDiv = container.querySelector(".td-queue-body");
+    const footer = container.querySelector(".td-queue-footer");
+    const title = container.querySelector(".td-queue-title");
+    const countEl = container.querySelector(".td-queue-count");
+    queuePanelOpen = !queuePanelOpen;
+    if (queuePanelOpen) {
+      container.style.minWidth = "180px";
+      container.style.maxWidth = "320px";
+      container.style.transform = "translateY(-50%)";
+      container.style.height = "auto";
+      // show gray rounded panel when expanded
+      container.style.background = "rgba(10,10,10,0.8)";
+      container.style.boxShadow = "0 2px 12px rgba(0,0,0,0.35)";
+      bodyDiv.style.display = "block";
+      if (footer) footer.style.display = "flex";
+      if (title) title.style.display = "block";
+      // restore count styling for expanded header
+      if (countEl) {
+        countEl.style.width = "auto";
+        countEl.style.height = "auto";
+        countEl.style.padding = "2px 6px";
+        countEl.style.borderRadius = "12px";
+      }
+      container.style.borderRadius = "8px";
+    } else {
+      container.style.minWidth = "56px";
+      container.style.maxWidth = "56px";
+      container.style.height = "56px";
+      // hide gray panel when collapsed
+      container.style.background = "transparent";
+      container.style.boxShadow = "none";
+      bodyDiv.style.display = "none";
+      if (footer) footer.style.display = "none";
+      if (title) title.style.display = "none";
+      // compact icon: center count
+      if (countEl) {
+        // make the badge slightly smaller than the container and fully circular
+        countEl.style.width = "44px";
+        countEl.style.height = "44px";
+        countEl.style.margin = "0 auto";
+        countEl.style.padding = "0";
+        countEl.style.borderRadius = "50%";
+        countEl.style.fontSize = "16px";
+        countEl.style.fontWeight = "600";
+        countEl.style.opacity = "0.95";
+      }
+      container.style.borderRadius = "50%";
+    }
+  };
+
+  const createQueuePanel = () => {
+    loadQueue();
+    const body = document.querySelector("body");
+    const container = document.createElement("div");
+    container.id = "tel-downloader-queue-container";
+    container.style.position = "fixed";
+    container.style.top = "50%";
+    container.style.transform = "translateY(-50%)";
+    container.style.right = "12px";
+    container.style.zIndex = 1001;
+    container.style.background = "transparent"; // remove gray circle behind badge
+    container.style.color = "#fff";
+    container.style.borderRadius = "50%";
+    container.style.fontSize = "12px";
+    container.style.minWidth = "56px";
+    container.style.maxWidth = "56px";
+    container.style.height = "56px";
+    container.style.boxShadow = "none";
+    container.style.overflow = "hidden";
+
+    const head = document.createElement("div");
+    head.style.display = "flex";
+    head.style.alignItems = "center";
+    head.style.justifyContent = "space-between";
+    head.style.padding = "6px";
+
+    const title = document.createElement("div");
+    title.className = "td-queue-title";
+    title.textContent = "Queue";
+    title.style.display = "none";
+
+    const ctr = document.createElement("div");
+    ctr.style.display = "flex";
+    ctr.style.alignItems = "center";
+    ctr.style.gap = "8px";
+
+    const count = document.createElement("div");
+    count.className = "td-queue-count";
+    count.textContent = downloadQueue.length;
+    // Make the badge a solid circular dot
+    count.style.background = "rgba(182,198,73,0.95)";
+    count.style.color = "#000";
+    count.style.padding = "0";
+    count.style.borderRadius = "50%";
+    count.style.fontSize = "16px";
+    count.style.fontWeight = "600";
+    count.style.width = "44px";
+    count.style.height = "44px";
+    count.style.margin = "0 auto";
+
+    // Make the count the clickable compact icon (centered)
+    count.style.display = "flex";
+    count.style.alignItems = "center";
+    count.style.justifyContent = "center";
+    count.style.width = "44px";
+    count.style.height = "44px";
+    count.style.padding = "0";
+    count.style.borderRadius = "50%";
+    count.style.cursor = "pointer";
+    count.onclick = toggleQueuePanel;
+
+    const toggle = document.createElement("button");
+    toggle.textContent = "▸";
+    toggle.style.cursor = "pointer";
+    // hide the separate toggle; clicking the count opens the panel
+    toggle.style.display = "none";
+
+    ctr.appendChild(count);
+    ctr.appendChild(toggle);
+    head.appendChild(title);
+    head.appendChild(ctr);
+
+    const bodyDiv = document.createElement("div");
+    bodyDiv.className = "td-queue-body";
+    bodyDiv.style.display = "none";
+    bodyDiv.style.maxHeight = "260px";
+    bodyDiv.style.overflow = "auto";
+
+    const list = document.createElement("div");
+    list.className = "td-queue-list";
+
+    const footer = document.createElement("div");
+    footer.className = "td-queue-footer";
+    footer.style.display = "flex";
+    footer.style.gap = "6px";
+    footer.style.padding = "6px";
+
+    const downloadAllBtn = document.createElement("button");
+    downloadAllBtn.textContent = "Download All";
+    downloadAllBtn.style.cursor = "pointer";
+    downloadAllBtn.onclick = downloadAll;
+
+    const clearBtn = document.createElement("button");
+    clearBtn.textContent = "Clear";
+    clearBtn.style.cursor = "pointer";
+    clearBtn.onclick = () => {
+      downloadQueue = [];
+      saveQueue();
+      renderQueuePanel();
+    };
+
+    footer.appendChild(downloadAllBtn);
+    footer.appendChild(clearBtn);
+    footer.style.display = "none";
+
+    bodyDiv.appendChild(list);
+    container.appendChild(head);
+    container.appendChild(bodyDiv);
+    container.appendChild(footer);
+    body.appendChild(container);
+    renderQueuePanel();
+  };
+
+  // Transient toast helper shown near the queue icon
+  const showToast = (message, duration = 2000) => {
+    try {
+      // remove existing toast if any
+      const prev = document.getElementById("tel-downloader-toast");
+      if (prev) prev.remove();
+
+      const toast = document.createElement("div");
+      toast.id = "tel-downloader-toast";
+      toast.textContent = message;
+      toast.style.position = "fixed";
+      // position slightly left of the queue icon (which is right:12px)
+      toast.style.right = "80px";
+      toast.style.top = "50%";
+      toast.style.transform = "translateY(-50%)";
+      toast.style.background = "rgba(0,0,0,0.8)";
+      toast.style.color = "#fff";
+      toast.style.padding = "8px 12px";
+      toast.style.borderRadius = "8px";
+      toast.style.zIndex = 1002;
+      toast.style.boxShadow = "0 2px 8px rgba(0,0,0,0.3)";
+      toast.style.opacity = "0";
+      toast.style.transition = "opacity 160ms ease-in-out";
+      document.body.appendChild(toast);
+      // force reflow then show
+      void toast.offsetWidth;
+      toast.style.opacity = "1";
+      setTimeout(() => {
+        toast.style.opacity = "0";
+        setTimeout(() => toast.remove(), 200);
+      }, duration);
+    } catch (e) {
+      /* ignore */
+    }
+  };
+
   const createProgressBar = (videoId, fileName) => {
     if (PROGRESS_MODE === "hidden") return;
     const isDarkMode =
@@ -162,7 +567,7 @@
     progressBar.querySelector("div").style.width = "100%";
   };
 
-  const tel_download_video = (url) => {
+  const tel_download_video = (url, opts = {}) => {
     let _blobs = [];
     let _next_offset = 0;
     let _total_size = null;
@@ -300,15 +705,15 @@
             )} bytes data from ${res.headers.get("Content-Range")}`,
             fileName,
           );
-          logger.info(
-            `Progress: ${((_next_offset * 100) / _total_size).toFixed(0)}%`,
-            fileName,
-          );
-          updateProgress(
-            videoId,
-            fileName,
-            ((_next_offset * 100) / _total_size).toFixed(0),
-          );
+          const prog = ((_next_offset * 100) / _total_size).toFixed(0);
+          logger.info(`Progress: ${prog}%`, fileName);
+          if (opts.onProgress) {
+            try {
+              opts.onProgress(Number(prog));
+            } catch (e) {}
+          } else {
+            updateProgress(videoId, fileName, prog);
+          }
           return res.blob();
         })
         .then((resBlob) => {
@@ -327,7 +732,13 @@
             // Try to save what we have
             if (_blobs.length > 0) {
               save();
-              completeProgress(videoId);
+              if (opts.onComplete) {
+                try {
+                  opts.onComplete();
+                } catch (e) {}
+              } else {
+                completeProgress(videoId);
+              }
             }
             return;
           }
@@ -342,12 +753,24 @@
             } else {
               save();
             }
-            completeProgress(videoId);
+            if (opts.onComplete) {
+              try {
+                opts.onComplete();
+              } catch (e) {}
+            } else {
+              completeProgress(videoId);
+            }
           }
         })
         .catch((reason) => {
           logger.error(reason, fileName);
-          AbortProgress(videoId);
+          if (opts.onError) {
+            try {
+              opts.onError(reason);
+            } catch (e) {}
+          } else {
+            AbortProgress(videoId);
+          }
         });
     };
 
@@ -407,11 +830,11 @@
         });
     } else {
       fetchNextPart(null);
-      createProgressBar(videoId, fileName);
+      if (!opts.hideProgress) createProgressBar(videoId, fileName);
     }
   };
 
-  const tel_download_audio = (url) => {
+  const tel_download_audio = (url, opts = {}) => {
     let _blobs = [];
     let _next_offset = 0;
     let _total_size = null;
@@ -432,9 +855,19 @@
           document.body.removeChild(a);
           window.URL.revokeObjectURL(blobUrl);
           logger.info("Blob download triggered", fileName);
+          if (opts.onComplete) {
+            try {
+              opts.onComplete();
+            } catch (e) {}
+          }
         })
         .catch((err) => {
           logger.error("Blob download failed: " + err.message, fileName);
+          if (opts.onError) {
+            try {
+              opts.onError(err);
+            } catch (e) {}
+          }
         });
       return;
     }
@@ -505,6 +938,11 @@
 
             _next_offset = endOffset + 1;
             _total_size = totalSize;
+            if (opts.onProgress && _total_size) {
+              try {
+                opts.onProgress(Math.floor((_next_offset * 100) / _total_size));
+              } catch (e) {}
+            }
           } finally {
             logger.info(
               `Get response: ${res.headers.get(
@@ -523,6 +961,11 @@
         })
         .then(() => {
           if (_next_offset < _total_size) {
+            if (opts.onProgress && _total_size) {
+              try {
+                opts.onProgress(Math.floor((_next_offset * 100) / _total_size));
+              } catch (e) {}
+            }
             fetchNextPart(_writable);
           } else {
             if (_writable !== null) {
@@ -532,10 +975,20 @@
             } else {
               save();
             }
+            if (opts.onComplete) {
+              try {
+                opts.onComplete();
+              } catch (e) {}
+            }
           }
         })
         .catch((reason) => {
           logger.error(reason, fileName);
+          if (opts.onError) {
+            try {
+              opts.onError(reason);
+            } catch (e) {}
+          }
         });
     };
 
@@ -601,7 +1054,7 @@
     }
   };
 
-  const tel_download_image = (imageUrl) => {
+  const tel_download_image = (imageUrl, opts = {}) => {
     const fileName =
       (Math.random() + 1).toString(36).substring(2, 10) + ".jpeg"; // assume jpeg
 
@@ -613,6 +1066,11 @@
     document.body.removeChild(a);
 
     logger.info("Download triggered", fileName);
+    if (opts.onComplete) {
+      try {
+        opts.onComplete();
+      } catch (e) {}
+    }
   };
 
   logger.info("Initialized");
@@ -642,13 +1100,13 @@
             video?.currentSrc ||
             video?.querySelector("source")?.src;
           if (videoSrc) {
-            tel_download_video(videoSrc);
+            addToQueue(videoSrc, "video");
           } else {
             // 2. Story with image
             const images = storiesContainer.querySelectorAll("img.PVZ8TOWS");
             if (images.length > 0) {
               const imageSrc = images[images.length - 1]?.src;
-              if (imageSrc) tel_download_image(imageSrc);
+              if (imageSrc) addToQueue(imageSrc, "image");
             }
           }
         };
@@ -696,7 +1154,7 @@
       downloadButton.setAttribute("data-tel-download-url", videoUrl);
       downloadButton.appendChild(downloadIcon);
       downloadButton.onclick = () => {
-        tel_download_video(videoPlayer.querySelector("video").currentSrc);
+        addToQueue(videoPlayer.querySelector("video").currentSrc, "video");
       };
 
       // Add download button to video controls
@@ -725,7 +1183,7 @@
         ) {
           // Update existing button
           telDownloadButton.onclick = () => {
-            tel_download_video(videoPlayer.querySelector("video").currentSrc);
+            addToQueue(videoPlayer.querySelector("video").currentSrc, "video");
           };
           telDownloadButton.setAttribute("data-tel-download-url", videoUrl);
         }
@@ -747,7 +1205,7 @@
       downloadButton.setAttribute("data-tel-download-url", img.src);
       downloadButton.appendChild(downloadIcon);
       downloadButton.onclick = () => {
-        tel_download_image(img.src);
+        addToQueue(img.src, "image");
       };
 
       // Add/Update/Remove download button to topbar
@@ -766,7 +1224,7 @@
         ) {
           // Update existing button
           telDownloadButton.onclick = () => {
-            tel_download_image(img.src);
+            addToQueue(img.src, "image");
           };
           telDownloadButton.setAttribute("data-tel-download-url", img.src);
         }
@@ -810,9 +1268,9 @@
         downloadButtonPinnedAudio.onclick = (e) => {
           e.stopPropagation();
           if (isAudio) {
-            tel_download_audio(link);
+            addToQueue(link, "audio");
           } else {
-            tel_download_video(link);
+            addToQueue(link, "video");
           }
         };
         downloadButtonPinnedAudio.setAttribute("data-mid", dataMid);
@@ -846,12 +1304,12 @@
             video?.currentSrc ||
             video?.querySelector("source")?.src;
           if (videoSrc) {
-            tel_download_video(videoSrc);
+            addToQueue(videoSrc, "video");
           } else {
             // 2. Story with image
             const imageSrc =
               storiesContainer.querySelector("img.media-photo")?.src;
-            if (imageSrc) tel_download_image(imageSrc);
+            if (imageSrc) addToQueue(imageSrc, "image");
           }
         };
         return downloadButton;
@@ -924,7 +1382,7 @@
           downloadButton.onclick = onDownload;
         } else {
           downloadButton.onclick = () => {
-            tel_download_video(mediaAspecter.querySelector("video").src);
+            addToQueue(mediaAspecter.querySelector("video").src, "video");
           };
         }
         brControls.prepend(downloadButton);
@@ -946,7 +1404,7 @@
         downloadButton.onclick = onDownload;
       } else {
         downloadButton.onclick = () => {
-          tel_download_video(mediaAspecter.querySelector("video").src);
+          addToQueue(mediaAspecter.querySelector("video").src, "video");
         };
       }
       mediaButtons.prepend(downloadButton);
@@ -969,7 +1427,7 @@
         downloadButton.onclick = onDownload;
       } else {
         downloadButton.onclick = () => {
-          tel_download_image(mediaAspecter.querySelector("img.thumbnail").src);
+          addToQueue(mediaAspecter.querySelector("img.thumbnail").src, "image");
         };
       }
       mediaButtons.prepend(downloadButton);
@@ -991,6 +1449,12 @@
     }
     body.appendChild(container);
   })();
+  // create queue UI on init
+  try {
+    createQueuePanel();
+  } catch (e) {
+    console.error(e && e.message);
+  }
 
   logger.info("Completed script setup.");
 })();
