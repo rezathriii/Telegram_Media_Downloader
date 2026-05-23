@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram Media Downloader
 // @name:en      Telegram Media Downloader
-// @version      1.0.0
+// @version      1.1.0
 // @namespace    https://github.com/rezathriii/Telegram-Media-Downloader
 // @description  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
 // @description:en  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
@@ -12,17 +12,16 @@
 // @icon         https://img.icons8.com/color/452/telegram-app--v5.png
 // ==/UserScript==
 
-
 (function () {
   const logger = {
     info: (message, fileName = null) => {
       console.log(
-        `[Tel Download] ${fileName ? `${fileName}: ` : ""}${message}`
+        `[Tel Download] ${fileName ? `${fileName}: ` : ""}${message}`,
       );
     },
     error: (message, fileName = null) => {
       console.error(
-        `[Tel Download] ${fileName ? `${fileName}: ` : ""}${message}`
+        `[Tel Download] ${fileName ? `${fileName}: ` : ""}${message}`,
       );
     },
   };
@@ -32,6 +31,9 @@
   const FORWARD_ICON = "\uE97A";
   const contentRangeRegex = /^bytes (\d+)-(\d+)\/(\d+)$/;
   const REFRESH_DELAY = 500;
+  // Progress UI mode: 'panel' = visible panel (default),
+  // 'background' = minimal background indicator, 'hidden' = no UI shown
+  const PROGRESS_MODE = "panel";
   const hashCode = (s) => {
     var h = 0,
       l = s.length,
@@ -45,11 +47,12 @@
   };
 
   const createProgressBar = (videoId, fileName) => {
+    if (PROGRESS_MODE === "hidden") return;
     const isDarkMode =
       document.querySelector("html").classList.contains("night") ||
       document.querySelector("html").classList.contains("theme-dark");
     const container = document.getElementById(
-      "tel-downloader-progress-bar-container"
+      "tel-downloader-progress-bar-container",
     );
     const innerContainer = document.createElement("div");
     innerContainer.id = "tel-downloader-progress-" + videoId;
@@ -75,9 +78,23 @@
     closeButton.style.fontSize = "1.2rem";
     closeButton.style.color = isDarkMode ? "#8a8a8a" : "white";
     closeButton.innerHTML = "&times;";
+    // Hide the UI instead of removing it so the download continues
     closeButton.onclick = function () {
-      container.removeChild(innerContainer);
+      try {
+        innerContainer.style.display = "none";
+        innerContainer.dataset.hidden = "1";
+      } catch (e) {
+        /* ignore */
+      }
     };
+
+    // If in background mode, make the bar smaller and hide the close button
+    if (PROGRESS_MODE === "background") {
+      innerContainer.style.width = "10rem";
+      innerContainer.style.padding = "0.2rem";
+      progressBar.style.height = "1rem";
+      closeButton.style.display = "none";
+    }
 
     const progressBar = document.createElement("div");
     progressBar.className = "progress";
@@ -113,8 +130,14 @@
 
   const updateProgress = (videoId, fileName, progress) => {
     const innerContainer = document.getElementById(
-      "tel-downloader-progress-" + videoId
+      "tel-downloader-progress-" + videoId,
     );
+    if (!innerContainer) return; // UI disabled or not created
+    // If user hid the UI, show it again (we update in background)
+    if (innerContainer.dataset.hidden === "1") {
+      innerContainer.style.display = "";
+      delete innerContainer.dataset.hidden;
+    }
     innerContainer.querySelector("p.filename").innerText = fileName;
     const progressBar = innerContainer.querySelector("div.progress");
     progressBar.querySelector("p").innerText = progress + "%";
@@ -155,7 +178,7 @@
     // 'stream/{"dcId":5,"location":{...},"size":...,"mimeType":"video/mp4","fileName":"xxxx.MP4"}'
     try {
       const metadata = JSON.parse(
-        decodeURIComponent(url.split("/")[url.split("/").length - 1])
+        decodeURIComponent(url.split("/")[url.split("/").length - 1]),
       );
       if (metadata.fileName) {
         fileName = metadata.fileName;
@@ -165,12 +188,35 @@
     }
     logger.info(`URL: ${url}`, fileName);
 
+    // If it's a blob URL, try direct download (for star-purchased or authenticated content)
+    if (url.startsWith("blob:")) {
+      logger.info("Blob URL detected, attempting direct download", fileName);
+      fetch(url, { credentials: "include" })
+        .then((res) => res.blob())
+        .then((blob) => {
+          const blobUrl = window.URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          document.body.appendChild(a);
+          a.href = blobUrl;
+          a.download = fileName;
+          a.click();
+          document.body.removeChild(a);
+          window.URL.revokeObjectURL(blobUrl);
+          logger.info("Blob download triggered", fileName);
+        })
+        .catch((err) => {
+          logger.error("Blob download failed: " + err.message, fileName);
+        });
+      return;
+    }
+
     const fetchNextPart = (_writable) => {
       fetch(url, {
         method: "GET",
         headers: {
           Range: `bytes=${_next_offset}-`,
         },
+        credentials: "include",
         "User-Agent":
           "User-Agent Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/117.0",
       })
@@ -186,9 +232,49 @@
           fileName =
             fileName.substring(0, fileName.indexOf(".") + 1) + _file_extension;
 
-          const match = res.headers
-            .get("Content-Range")
-            .match(contentRangeRegex);
+          const contentRange = res.headers.get("Content-Range");
+
+          // Handle videos without range support (like star-purchased content)
+          if (!contentRange && res.status === 200) {
+            logger.info(
+              "Video doesn't support range requests, downloading in full",
+              fileName,
+            );
+            const contentLength = res.headers.get("Content-Length");
+            if (contentLength) {
+              _total_size = parseInt(contentLength);
+              _next_offset = _total_size;
+              logger.info(`Full download: ${_total_size} bytes`, fileName);
+            } else {
+              // If no content-length, we'll get the full blob anyway
+              _total_size = 1; // Set to non-zero to proceed
+              _next_offset = 1;
+            }
+            return res.blob();
+          }
+
+          const match = contentRange
+            ? contentRange.match(contentRangeRegex)
+            : null;
+          if (!match && contentRange) {
+            throw new Error("Invalid Content-Range header: " + contentRange);
+          }
+          if (!match && !contentRange) {
+            // Fallback for missing Content-Range
+            logger.info(
+              "No Content-Range header, treating as full download",
+              fileName,
+            );
+            const contentLength = res.headers.get("Content-Length");
+            if (contentLength) {
+              _total_size = parseInt(contentLength);
+              _next_offset = _total_size;
+            } else {
+              _total_size = 1;
+              _next_offset = 1;
+            }
+            return res.blob();
+          }
 
           const startOffset = parseInt(match[1]);
           const endOffset = parseInt(match[2]);
@@ -210,18 +296,18 @@
 
           logger.info(
             `Get response: ${res.headers.get(
-              "Content-Length"
+              "Content-Length",
             )} bytes data from ${res.headers.get("Content-Range")}`,
-            fileName
+            fileName,
           );
           logger.info(
             `Progress: ${((_next_offset * 100) / _total_size).toFixed(0)}%`,
-            fileName
+            fileName,
           );
           updateProgress(
             videoId,
             fileName,
-            ((_next_offset * 100) / _total_size).toFixed(0)
+            ((_next_offset * 100) / _total_size).toFixed(0),
           );
           return res.blob();
         })
@@ -234,7 +320,16 @@
         })
         .then(() => {
           if (!_total_size) {
-            throw new Error("_total_size is NULL");
+            logger.error(
+              "_total_size is NULL, attempting to save anyway",
+              fileName,
+            );
+            // Try to save what we have
+            if (_blobs.length > 0) {
+              save();
+              completeProgress(videoId);
+            }
+            return;
           }
 
           if (_next_offset < _total_size) {
@@ -277,16 +372,20 @@
     };
 
     const supportsFileSystemAccess =
-      "showSaveFilePicker" in unsafeWindow &&
+      "showSaveFilePicker" in window &&
       (() => {
         try {
-          return unsafeWindow.self === unsafeWindow.top;
+          return window.self === window.top;
         } catch {
           return false;
         }
       })();
-    if (supportsFileSystemAccess) {
-      unsafeWindow
+
+    // Safari and some browsers don't support File System Access API
+    // Always use the blob method as it's more compatible
+    if (supportsFileSystemAccess && false) {
+      // Disabled for better compatibility
+      window
         .showSaveFilePicker({
           suggestedName: fileName,
         })
@@ -295,7 +394,7 @@
             .createWritable()
             .then((writable) => {
               fetchNextPart(writable);
-              createProgressBar(videoId);
+              createProgressBar(videoId, fileName);
             })
             .catch((err) => {
               console.error(err.name, err.message);
@@ -308,7 +407,7 @@
         });
     } else {
       fetchNextPart(null);
-      createProgressBar(videoId);
+      createProgressBar(videoId, fileName);
     }
   };
 
@@ -318,18 +417,41 @@
     let _total_size = null;
     const fileName = hashCode(url).toString(36) + ".ogg";
 
+    // If it's a blob URL, try direct download (for star-purchased or authenticated content)
+    if (url.startsWith("blob:")) {
+      logger.info("Blob URL detected, attempting direct download", fileName);
+      fetch(url, { credentials: "include" })
+        .then((res) => res.blob())
+        .then((blob) => {
+          const blobUrl = window.URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          document.body.appendChild(a);
+          a.href = blobUrl;
+          a.download = fileName;
+          a.click();
+          document.body.removeChild(a);
+          window.URL.revokeObjectURL(blobUrl);
+          logger.info("Blob download triggered", fileName);
+        })
+        .catch((err) => {
+          logger.error("Blob download failed: " + err.message, fileName);
+        });
+      return;
+    }
+
     const fetchNextPart = (_writable) => {
       fetch(url, {
         method: "GET",
         headers: {
           Range: `bytes=${_next_offset}-`,
         },
+        credentials: "include",
       })
         .then((res) => {
           if (res.status !== 206 && res.status !== 200) {
             logger.error(
               "Non 200/206 response was received: " + res.status,
-              fileName
+              fileName,
             );
             return;
           }
@@ -338,15 +460,33 @@
           if (!mime.startsWith("audio/")) {
             logger.error(
               "Get non audio response with MIME type " + mime,
-              fileName
+              fileName,
             );
             throw "Get non audio response with MIME type " + mime;
           }
 
+          const contentRange = res.headers.get("Content-Range");
+
+          // Handle audio without range support (like star-purchased content)
+          if (!contentRange && res.status === 200) {
+            logger.info(
+              "Audio doesn't support range requests, downloading in full",
+              fileName,
+            );
+            const contentLength = res.headers.get("Content-Length");
+            if (contentLength) {
+              _total_size = parseInt(contentLength);
+              _next_offset = _total_size;
+            }
+            return res.blob();
+          }
+
           try {
-            const match = res.headers
-              .get("Content-Range")
-              .match(contentRangeRegex);
+            const match = contentRange.match(contentRangeRegex);
+
+            if (!match) {
+              throw new Error("Invalid Content-Range header: " + contentRange);
+            }
 
             const startOffset = parseInt(match[1]);
             const endOffset = parseInt(match[2]);
@@ -368,8 +508,8 @@
           } finally {
             logger.info(
               `Get response: ${res.headers.get(
-                "Content-Length"
-              )} bytes data from ${res.headers.get("Content-Range")}`
+                "Content-Length",
+              )} bytes data from ${res.headers.get("Content-Range")}`,
             );
             return res.blob();
           }
@@ -402,7 +542,7 @@
     const save = () => {
       logger.info(
         "Finish downloading blobs. Concatenating blobs and downloading...",
-        fileName
+        fileName,
       );
 
       let blob = new Blob(_blobs, { type: "audio/ogg" });
@@ -424,16 +564,20 @@
     };
 
     const supportsFileSystemAccess =
-      "showSaveFilePicker" in unsafeWindow &&
+      "showSaveFilePicker" in window &&
       (() => {
         try {
-          return unsafeWindow.self === unsafeWindow.top;
+          return window.self === window.top;
         } catch {
           return false;
         }
       })();
-    if (supportsFileSystemAccess) {
-      unsafeWindow
+
+    // Safari and some browsers don't support File System Access API
+    // Always use the blob method as it's more compatible
+    if (supportsFileSystemAccess && false) {
+      // Disabled for better compatibility
+      window
         .showSaveFilePicker({
           suggestedName: fileName,
         })
@@ -518,36 +662,36 @@
         console.log("storyHeader");
         storyHeader.insertBefore(
           createDownloadButton(),
-          storyHeader.querySelector("button")
+          storyHeader.querySelector("button"),
         );
       }
     }
 
     // All media opened are located in .media-viewer-movers > .media-viewer-aspecter
     const mediaContainer = document.querySelector(
-      "#MediaViewer .MediaViewerSlide--active"
+      "#MediaViewer .MediaViewerSlide--active",
     );
     const mediaViewerActions = document.querySelector(
-      "#MediaViewer .MediaViewerActions"
+      "#MediaViewer .MediaViewerActions",
     );
     if (!mediaContainer || !mediaViewerActions) return;
 
     // Videos in channels
     const videoPlayer = mediaContainer.querySelector(
-      ".MediaViewerContent > .VideoPlayer"
+      ".MediaViewerContent > .VideoPlayer",
     );
     const img = mediaContainer.querySelector(".MediaViewerContent > div > img");
     // 1. Video player detected - Video or GIF
     // container > .MediaViewerSlides > .MediaViewerSlide > .MediaViewerContent > .VideoPlayer > video[src]
-    const downloadIcon = document.createElement("i");
-    downloadIcon.className = "icon icon-download";
-    const downloadButton = document.createElement("button");
-    downloadButton.className =
-      "Button smaller translucent-white round tel-download";
-    downloadButton.setAttribute("type", "button");
-    downloadButton.setAttribute("title", "Download");
-    downloadButton.setAttribute("aria-label", "Download");
     if (videoPlayer) {
+      const downloadIcon = document.createElement("i");
+      downloadIcon.className = "icon icon-download";
+      const downloadButton = document.createElement("button");
+      downloadButton.className =
+        "Button smaller translucent-white round tel-download";
+      downloadButton.setAttribute("type", "button");
+      downloadButton.setAttribute("title", "Download");
+      downloadButton.setAttribute("aria-label", "Download");
       const videoUrl = videoPlayer.querySelector("video").currentSrc;
       downloadButton.setAttribute("data-tel-download-url", videoUrl);
       downloadButton.appendChild(downloadIcon);
@@ -568,7 +712,7 @@
       // Add/Update/Remove download button to topbar
       if (mediaViewerActions.querySelector("button.tel-download")) {
         const telDownloadButton = mediaViewerActions.querySelector(
-          "button.tel-download"
+          "button.tel-download",
         );
         if (
           mediaViewerActions.querySelectorAll('button[title="Download"]')
@@ -592,6 +736,14 @@
         mediaViewerActions.prepend(downloadButton);
       }
     } else if (img && img.src) {
+      const downloadIcon = document.createElement("i");
+      downloadIcon.className = "icon icon-download";
+      const downloadButton = document.createElement("button");
+      downloadButton.className =
+        "Button smaller translucent-white round tel-download";
+      downloadButton.setAttribute("type", "button");
+      downloadButton.setAttribute("title", "Download");
+      downloadButton.setAttribute("aria-label", "Download");
       downloadButton.setAttribute("data-tel-download-url", img.src);
       downloadButton.appendChild(downloadIcon);
       downloadButton.onclick = () => {
@@ -601,7 +753,7 @@
       // Add/Update/Remove download button to topbar
       if (mediaViewerActions.querySelector("button.tel-download")) {
         const telDownloadButton = mediaViewerActions.querySelector(
-          "button.tel-download"
+          "button.tel-download",
         );
         if (
           mediaViewerActions.querySelectorAll('button[title="Download"]')
@@ -658,14 +810,16 @@
         downloadButtonPinnedAudio.onclick = (e) => {
           e.stopPropagation();
           if (isAudio) {
-              tel_download_audio(link);
+            tel_download_audio(link);
           } else {
-              tel_download_video(link);
+            tel_download_video(link);
           }
         };
         downloadButtonPinnedAudio.setAttribute("data-mid", dataMid);
-        const link = audioElement.audio && audioElement.audio.getAttribute("src");
-        const isAudio = audioElement.audio && audioElement.audio instanceof HTMLAudioElement
+        const link =
+          audioElement.audio && audioElement.audio.getAttribute("src");
+        const isAudio =
+          audioElement.audio && audioElement.audio instanceof HTMLAudioElement;
         if (link) {
           pinnedAudio
             .querySelector(".pinned-container-wrapper-utils")
@@ -704,14 +858,14 @@
       };
 
       const storyHeader = storiesContainer.querySelector(
-        "[class^='_ViewerStoryHeaderRight']"
+        "[class^='_ViewerStoryHeaderRight']",
       );
       if (storyHeader && !storyHeader.querySelector(".tel-download")) {
         storyHeader.prepend(createDownloadButton());
       }
 
       const storyFooter = storiesContainer.querySelector(
-        "[class^='_ViewerStoryFooterRight']"
+        "[class^='_ViewerStoryFooterRight']",
       );
       if (storyFooter && !storyFooter.querySelector(".tel-download")) {
         storyFooter.prepend(createDownloadButton());
@@ -722,10 +876,10 @@
     const mediaContainer = document.querySelector(".media-viewer-whole");
     if (!mediaContainer) return;
     const mediaAspecter = mediaContainer.querySelector(
-      ".media-viewer-movers .media-viewer-aspecter"
+      ".media-viewer-movers .media-viewer-aspecter",
     );
     const mediaButtons = mediaContainer.querySelector(
-      ".media-viewer-topbar .media-viewer-buttons"
+      ".media-viewer-topbar .media-viewer-buttons",
     );
     if (!mediaAspecter || !mediaButtons) return;
 
@@ -753,11 +907,11 @@
 
       // add download button to videos
       const controls = mediaAspecter.querySelector(
-        ".default__controls.ckin__controls"
+        ".default__controls.ckin__controls",
       );
       if (controls && !controls.querySelector(".tel-download")) {
         const brControls = controls.querySelector(
-          ".bottom-controls .right-controls"
+          ".bottom-controls .right-controls",
         );
         const downloadButton = document.createElement("button");
         downloadButton.className =
@@ -833,7 +987,7 @@
     if (location.pathname.startsWith("/k/")) {
       container.style.zIndex = 4;
     } else {
-      container.style.zIndex = 1600;
+      container.style.zIndex = 999;
     }
     body.appendChild(container);
   })();
